@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { useAuth, UserButton } from "@clerk/nextjs";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 
 interface BlueprintScore {
   value: number;
@@ -30,6 +31,7 @@ interface SavedBlueprint {
 }
 
 export default function DashboardPage() {
+  const router = useRouter();
   const { isSignedIn, isLoaded } = useAuth();
   const [blueprints, setBlueprints] = useState<SavedBlueprint[]>([]);
   const [loading, setLoading] = useState(true);
@@ -37,7 +39,7 @@ export default function DashboardPage() {
   useEffect(() => {
     if (!isLoaded) return;
     if (!isSignedIn) {
-      window.location.href = "/sign-in";
+      router.replace("/sign-in");
       return;
     }
     fetch("/api/get-blueprints")
@@ -47,7 +49,7 @@ export default function DashboardPage() {
         setLoading(false);
       })
       .catch(() => setLoading(false));
-  }, [isLoaded, isSignedIn]);
+  }, [isLoaded, isSignedIn, router]);
 
   function formatDate(iso: string) {
     return new Date(iso).toLocaleDateString("en-US", {
@@ -119,10 +121,10 @@ export default function DashboardPage() {
           const summary = bp.blueprint?.sections?.[0]?.content ?? "";
 
           return (
-            <div
+            <Link
               key={bp.id}
+              href={`/blueprint/${bp.id}`}
               className="dash-card"
-              onClick={() => window.location.href = `/blueprint/${bp.id}`}
             >
               <div className="dash-card-inner">
                 <div className="dash-card-left">
@@ -141,7 +143,7 @@ export default function DashboardPage() {
                 </div>
                 <div className="dash-card-arrow">→</div>
               </div>
-            </div>
+            </Link>
           );
         })}
       </div>

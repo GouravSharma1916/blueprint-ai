@@ -1,23 +1,26 @@
 // app/api/build-interest/route.ts
 import { auth, clerkClient } from "@clerk/nextjs/server";
-import { createClient } from "@supabase/supabase-js";
-
-const supabase = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL!,
-  process.env.SUPABASE_SERVICE_ROLE_KEY!
-);
+import {
+  ApiError,
+  clientRateLimitKey,
+  enforceRateLimit,
+  jsonError,
+  parseJson,
+} from "@/lib/api";
+import { buildInterestSchema } from "@/lib/schemas";
+import { getSupabaseAdmin } from "@/lib/server";
 
 export async function POST(req: Request) {
   try {
-    const body = await req.json();
+    const body = await parseJson(req, buildInterestSchema);
     const { blueprint_id, response, feedback, email, image_url } = body;
-
-    if (!blueprint_id || !response) {
-      return Response.json({ error: "Missing required fields" }, { status: 400 });
-    }
 
     // Try to get logged-in user
     const { userId } = await auth();
+    enforceRateLimit(clientRateLimitKey(req, userId), {
+      limit: 10,
+      windowMs: 10 * 60 * 1000,
+    });
 
     // Guest users must provide an email
     if (!userId && !email) {
@@ -46,7 +49,7 @@ export async function POST(req: Request) {
       }
     }
 
-    const { error } = await supabase.from("build_interest").insert({
+    const { error } = await getSupabaseAdmin().from("build_interest").insert({
       clerk_user_id: userId ?? null,
       blueprint_id,
       response,            // "yes" | "maybe" | "no"
@@ -57,14 +60,12 @@ export async function POST(req: Request) {
     });
 
     if (error) {
-      console.error("Supabase insert error:", error.message);
-      return Response.json({ error: error.message }, { status: 500 });
+      console.error("Supabase build-interest insert error:", error);
+      throw new ApiError("Could not save response", 500);
     }
 
     return Response.json({ success: true });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Unknown error";
-    console.error("Build interest error:", message);
-    return Response.json({ error: message }, { status: 500 });
+    return jsonError(error);
   }
 }

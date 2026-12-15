@@ -1,7 +1,9 @@
 "use client";
 
-import { useEffect, useState, useRef } from "react";
-import { useAuth, useUser } from "@clerk/nextjs";
+import { useCallback, useEffect, useState, useRef } from "react";
+import { useAuth } from "@clerk/nextjs";
+import Link from "next/link";
+import { useRouter } from "next/navigation";
 
 type Stage = "thinking" | "generating" | "finalizing" | "done" | "error";
 type Confidence = "High" | "Medium" | "Low";
@@ -101,6 +103,11 @@ interface Blueprint {
   sections: BlueprintSection[];
 }
 
+interface ChatMessage {
+  role: "user" | "assistant";
+  content: string;
+}
+
 const SECTION_META: Record<number, { accent?: string }> = {
   8:  { accent: "risk" },
   11: { accent: "founder" },
@@ -157,7 +164,6 @@ function analyzeStreamProgress(raw: string): StreamProgress {
   };
 }
 
-// ── Linkify: turns any raw http(s) URL inside a string into a real clickable <a> ──
 function linkify(text: string): React.ReactNode {
   if (!text) return text;
   const urlRegex = /(https?:\/\/[^\s)]+)/g;
@@ -238,7 +244,7 @@ function useRotatingMessage(active: boolean, intervalMs = 2600) {
       setIndex((i) => (i + 1) % ROTATING_MESSAGES.length);
     }, intervalMs);
     return () => clearInterval(id);
-  }, [active]);
+  }, [active, intervalMs]);
   return ROTATING_MESSAGES[index];
 }
 
@@ -724,6 +730,213 @@ function SectionCard({ section, delay }: { section: BlueprintSection; delay: num
   );
 }
 
+// ─── CHAT PANEL ───────────────────────────────────────────────────────────────
+const SUGGESTED_PROMPTS = [
+  "Make the MVP scope smaller — I only have 2 weeks",
+  "I'm building this in India, not the US — adjust the GTM",
+  "Push back on the biggest risk — I think it's wrong",
+  "What's the one thing I should validate this week?",
+  "Rewrite the 30-day plan to be more aggressive",
+];
+
+function ChatPanel({ blueprint }: { blueprint: Blueprint }) {
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [input, setInput] = useState("");
+  const [streaming, setStreaming] = useState(false);
+  const [open, setOpen] = useState(false);
+  const bottomRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const accumulatedRef = useRef("");
+
+  useEffect(() => {
+    if (open && messages.length === 0) {
+      // small scroll delay so the panel animates in first
+      setTimeout(() => inputRef.current?.focus(), 300);
+    }
+  }, [open, messages.length]);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages, streaming]);
+
+  async function sendMessage(text: string) {
+    if (!text.trim() || streaming) return;
+    const userMsg: ChatMessage = { role: "user", content: text.trim() };
+    const newMessages = [...messages, userMsg];
+    setMessages(newMessages);
+    setInput("");
+    setStreaming(true);
+
+    const assistantMsg: ChatMessage = { role: "assistant", content: "" };
+    setMessages([...newMessages, assistantMsg]);
+
+    try {
+      const res = await fetch("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ messages: newMessages, blueprint }),
+      });
+
+      if (!res.ok || !res.body) {
+        let detail = "";
+        try {
+          const errJson = await res.json();
+          detail = errJson.detail || errJson.error || "";
+        } catch { /* body wasn't JSON, or already consumed */ }
+        setMessages(prev => {
+          const updated = [...prev];
+          updated[updated.length - 1] = {
+            role: "assistant",
+            content: detail
+              ? `Something went wrong: ${detail}`
+              : "Something went wrong. Try again.",
+          };
+          return updated;
+        });
+        setStreaming(false);
+        return;
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      accumulatedRef.current = "";
+      let sseBuffer = "";
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        sseBuffer += decoder.decode(value, { stream: true });
+        const lines = sseBuffer.split("\n");
+        sseBuffer = lines.pop() ?? "";
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith("data:")) continue;
+          const payload = trimmed.slice(5).trim();
+          if (payload === "[DONE]") continue;
+          try {
+            const json = JSON.parse(payload);
+            const delta = json.choices?.[0]?.delta?.content;
+            if (delta) {
+              accumulatedRef.current += delta;
+              setMessages(prev => {
+                const updated = [...prev];
+                updated[updated.length - 1] = {
+                  role: "assistant",
+                  content: accumulatedRef.current,
+                };
+                return updated;
+              });
+            }
+          } catch { /* incomplete chunk */ }
+        }
+      }
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : "";
+      setMessages(prev => {
+        const updated = [...prev];
+        updated[updated.length - 1] = {
+          role: "assistant",
+          content: detail ? `Something went wrong: ${detail}` : "Something went wrong. Try again.",
+        };
+        return updated;
+      });
+    } finally {
+      setStreaming(false);
+    }
+  }
+
+  return (
+    <div className="chat-wrap">
+      {!open ? (
+        <button className="chat-open-btn" onClick={() => setOpen(true)}>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
+          </svg>
+          Refine this blueprint
+          <span className="chat-open-hint">Ask questions, push back, adjust for your context</span>
+        </button>
+      ) : (
+        <div className="chat-panel">
+          <div className="chat-panel-header">
+            <div className="chat-panel-header-left">
+              <p className="chat-panel-title">Refine your blueprint</p>
+              <p className="chat-panel-sub">Push back, ask follow-ups, adjust for your context</p>
+            </div>
+            <button className="chat-panel-close" onClick={() => setOpen(false)} aria-label="Close chat">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+              </svg>
+            </button>
+          </div>
+
+          <div className="chat-messages">
+            {messages.length === 0 && (
+              <div className="chat-empty">
+                <p className="chat-empty-title">What do you want to dig into?</p>
+                <div className="chat-prompts">
+                  {SUGGESTED_PROMPTS.map((p, i) => (
+                    <button key={i} className="chat-prompt-btn" onClick={() => sendMessage(p)}>
+                      {p}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+            {messages.map((msg, i) => (
+              <div key={i} className={`chat-msg chat-msg--${msg.role}`}>
+                <div className="chat-msg-bubble">
+                  {msg.content || (msg.role === "assistant" && streaming && i === messages.length - 1 ? (
+                    <span className="chat-thinking">
+                      <span /><span /><span />
+                    </span>
+                  ) : "")}
+                </div>
+              </div>
+            ))}
+            <div ref={bottomRef} />
+          </div>
+
+          <div className="chat-input-row">
+            <textarea
+              ref={inputRef}
+              className="chat-input"
+              rows={2}
+              placeholder="Ask anything about your blueprint..."
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                  e.preventDefault();
+                  sendMessage(input);
+                }
+              }}
+              disabled={streaming}
+            />
+            <button
+              className="chat-send-btn"
+              onClick={() => sendMessage(input)}
+              disabled={streaming || !input.trim()}
+              aria-label="Send"
+            >
+              {streaming ? (
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                  <rect x="6" y="6" width="12" height="12" rx="2"/>
+                </svg>
+              ) : (
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                  <line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/>
+                </svg>
+              )}
+            </button>
+          </div>
+          <p className="chat-hint">⌘ + Enter to send</p>
+        </div>
+      )}
+    </div>
+  );
+}
+// ─────────────────────────────────────────────────────────────────────────────
+
 async function generatePDF(blueprint: Blueprint) {
   const { jsPDF } = await import("jspdf");
   const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
@@ -860,107 +1073,167 @@ async function generatePDF(blueprint: Blueprint) {
   doc.save("blueprint.pdf");
 }
 
-type BuildModalStep = "pricing" | "yes_maybe" | "no_feedback" | "done";
+// ─── BUILD PROGRESS MODAL ──────────────────────────────────────────────────
+// Replaces the old yes/maybe/no interest modal. Free during early access —
+// clicking "Build this for me" goes straight to generation, no gate.
+// Add a real charge here later by inserting a payment step before generate().
+//
+// Also checks for an existing build first (mvp_generations cache) so:
+// 1. Repeat visits don't silently re-run the LLM pipeline
+// 2. The user sees exactly what files are in the zip before/after downloading —
+//    transparency instead of a black-box download.
+type BuildProgressStep = "checking" | "generating" | "done" | "error";
+interface MvpFileEntry { path: string; }
 
-function BuildThisModal({
-  blueprintId, userEmail, userImageUrl, onClose,
+function BuildProgressModal({
+  blueprintId, onClose, onBuildStatusChange,
 }: {
   blueprintId: string | null;
-  userEmail: string | null;
-  userImageUrl: string | null;
   onClose: () => void;
+  onBuildStatusChange?: (built: boolean) => void;
 }) {
-  const [step, setStep] = useState<BuildModalStep>("pricing");
-  const [feedback, setFeedback] = useState("");
-  const [saving, setSaving] = useState(false);
+  const [step, setStep] = useState<BuildProgressStep>("checking");
   const [error, setError] = useState("");
+  const [files, setFiles] = useState<MvpFileEntry[]>([]);
+  const startedRef = useRef(false);
 
-  async function save(response: "yes" | "maybe" | "no", fb?: string) {
-    setSaving(true); setError("");
+  useEffect(() => {
+    if (startedRef.current) return;
+    startedRef.current = true;
+    checkThenGenerate();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  async function fetchManifest(): Promise<MvpFileEntry[]> {
+    if (!blueprintId) return [];
     try {
-      const res = await fetch("/api/build-interest", {
+      const res = await fetch(`/api/generate-mvp?blueprint_id=${blueprintId}`);
+      if (!res.ok) return [];
+      const data = await res.json();
+      return data.generated ? (data.files ?? []) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  async function checkThenGenerate() {
+    if (!blueprintId) {
+      setError("Save your blueprint first, then try again.");
+      setStep("error");
+      return;
+    }
+    setStep("checking");
+    const existing = await fetchManifest();
+    if (existing.length > 0) {
+      setFiles(existing);
+      setStep("done");
+      onBuildStatusChange?.(true);
+      return;
+    }
+    await generate();
+  }
+
+  async function generate() {
+    if (!blueprintId) {
+      setError("Save your blueprint first, then try again.");
+      setStep("error");
+      return;
+    }
+    setStep("generating");
+    setError("");
+    try {
+      const res = await fetch("/api/generate-mvp", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ blueprint_id: blueprintId, response, feedback: fb ?? null, email: userEmail, image_url: userImageUrl }),
+        body: JSON.stringify({ blueprint_id: blueprintId }),
       });
-      if (!res.ok) { const d = await res.json(); throw new Error(d.error ?? "Something went wrong"); }
+
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({})) as Partial<{
+          error: string;
+          detail: string;
+        }>;
+        throw new Error(d.error || d.detail || `Generation failed (${res.status})`);
+      }
+
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "mvp.zip";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+
+      // Fetch the manifest for display — this is a fast cache read at this
+      // point since the POST above just wrote the cache row.
+      const manifest = await fetchManifest();
+      setFiles(manifest);
+      setStep("done");
+      onBuildStatusChange?.(true);
     } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : "Failed to save");
-      setSaving(false); return false;
+      setError(e instanceof Error ? e.message : "Generation failed");
+      setStep("error");
     }
-    setSaving(false); return true;
-  }
-
-  function handleResponse(r: "yes" | "maybe" | "no") {
-    if (r === "no") { setStep("no_feedback"); }
-    else { save(r).then((ok) => { if (ok) setStep("yes_maybe"); }); }
-  }
-
-  async function submitFeedback() {
-    const ok = await save("no", feedback);
-    if (ok) setStep("done");
   }
 
   return (
     <div className="modal-overlay" onClick={onClose}>
       <div className="modal-box build-modal-box" onClick={(e) => e.stopPropagation()}>
         <button className="build-modal-close" onClick={onClose} aria-label="Close">×</button>
-        {step === "pricing" && (
-          <>
-            <p className="build-modal-eyebrow">Early access</p>
-            <h2 className="build-modal-title">Get this built for you</h2>
-            <p className="build-modal-sub">We'll turn your blueprint into a working MVP — code files, GitHub repo, and deployment guide.</p>
-            <div className="build-modal-price-card">
-              <div className="build-modal-price-row">
-                <span className="build-modal-price">₹20</span>
-                <span className="build-modal-price-note">one-time</span>
-              </div>
-              <ul className="build-modal-perks">
-                <li>Full source code for your MVP</li>
-                <li>Private GitHub repo delivered to you</li>
-                <li>Step-by-step deployment guide</li>
-              </ul>
-            </div>
-            <p className="build-modal-question">Are you interested?</p>
-            <div className="build-modal-actions">
-              <button className="build-btn-yes" onClick={() => handleResponse("yes")} disabled={saving}>Yes</button>
-              <button className="build-btn-maybe" onClick={() => handleResponse("maybe")} disabled={saving}>Maybe</button>
-              <button className="build-btn-no" onClick={() => handleResponse("no")} disabled={saving}>No</button>
-            </div>
-            {error && <p className="build-modal-error">{error}</p>}
-          </>
-        )}
-        {step === "yes_maybe" && (
+
+        {step === "checking" && (
           <div className="build-modal-confirm">
-            <h2 className="build-modal-title">You're on the list</h2>
-            <p className="build-modal-sub">We're launching this in the next few days. You'll be the first to know — we'll reach out on your registered email, the moment it's live.</p>
+            <p className="build-modal-eyebrow">Checking</p>
+            <h2 className="build-modal-title">Looking for an existing build…</h2>
+            <div className="build-modal-spinner" />
+          </div>
+        )}
+
+        {step === "generating" && (
+          <div className="build-modal-confirm">
+            <p className="build-modal-eyebrow">Free during early access</p>
+            <h2 className="build-modal-title">Generating your MVP…</h2>
+            <p className="build-modal-sub">This takes about 30–60 seconds — writing code files, README, and setup guide straight from your blueprint&apos;s MVP scope.</p>
+            <div className="build-modal-spinner" />
+          </div>
+        )}
+
+        {step === "done" && (
+          <div className="build-modal-confirm">
+            <h2 className="build-modal-title">Your MVP is ready</h2>
+            <p className="build-modal-sub">mvp.zip should be downloading now. This build is saved to your account — come back to this blueprint anytime to re-download the same files without regenerating.</p>
+            {files.length > 0 && (
+              <div className="build-modal-filelist">
+                <p className="build-modal-filelist-label">What&apos;s inside ({files.length} files)</p>
+                <ul>
+                  {files.map((f, i) => <li key={i}>{f.path}</li>)}
+                </ul>
+              </div>
+            )}
+            <p className="build-modal-caveat">No build or test check has been run on this code — review it before relying on it.</p>
+            <button className="build-btn-yes" style={{ width: "100%" }} onClick={generate}>Download again</button>
             <button className="build-modal-link-btn" onClick={onClose}>Back to blueprint</button>
           </div>
         )}
-        {step === "no_feedback" && (
-          <>
-            <h2 className="build-modal-title">Got it — what would you need instead?</h2>
-            <p className="build-modal-sub">Your feedback helps us build something actually useful.</p>
-            <textarea rows={4} placeholder="e.g. I'd want it cheaper, or I'd prefer to build it myself with more guidance…" value={feedback} onChange={(e) => setFeedback(e.target.value)} className="build-modal-textarea" />
-            <button className="build-btn-yes" style={{ width: "100%" }} onClick={submitFeedback} disabled={saving || !feedback.trim()}>
-              {saving ? "Saving…" : "Send feedback"}
-            </button>
-            {error && <p className="build-modal-error">{error}</p>}
-          </>
-        )}
-        {step === "done" && (
+
+        {step === "error" && (
           <div className="build-modal-confirm">
-            <h2 className="build-modal-title">Thanks for the feedback</h2>
-            <p className="build-modal-sub">We read every response. This helps us build something you'd actually use.</p>
-            <button className="build-modal-link-btn" onClick={onClose}>Back to blueprint</button>
+            <h2 className="build-modal-title">Something went wrong</h2>
+            <p className="build-modal-sub">{error}</p>
+            <button className="build-btn-yes" style={{ width: "100%" }} onClick={generate}>Try again</button>
+            <button className="build-modal-link-btn" onClick={onClose}>Close</button>
           </div>
         )}
       </div>
     </div>
   );
 }
+// ─────────────────────────────────────────────────────────────────────────────
 
 export default function BlueprintPage() {
+  const router = useRouter();
   const [loading, setLoading]               = useState(true);
   const [stage, setStage]                   = useState<Stage>("thinking");
   const [blueprint, setBlueprint]           = useState<Blueprint | null>(null);
@@ -971,20 +1244,24 @@ export default function BlueprintPage() {
   const [saved, setSaved]                   = useState(false);
   const [blueprintId, setBlueprintId]       = useState<string | null>(null);
   const [showBuildModal, setShowBuildModal] = useState(false);
+  const [mvpAlreadyBuilt, setMvpAlreadyBuilt] = useState(false);
   const [pdfLoading, setPdfLoading]         = useState(false);
   const saveAttempted                       = useRef(false);
+  const accumulatedRef                      = useRef("");
   const { isSignedIn, isLoaded }            = useAuth();
-  const { user }                            = useUser();
 
-  const userEmail    = user?.primaryEmailAddress?.emailAddress ?? null;
-  const userImageUrl = user?.imageUrl ?? null;
-
+  // Check once we have a blueprintId whether an MVP was already generated for
+  // it, so the CTA reflects reality instead of always saying "Build this for
+  // me" even after the founder already has it.
   useEffect(() => {
-    if (!isLoaded || !blueprint || saved || saveAttempted.current) return;
-    if (isSignedIn) { saveAttempted.current = true; autoSave(blueprint); }
-  }, [blueprint, isSignedIn, isLoaded, saved]);
+    if (!blueprintId || !isSignedIn) return;
+    fetch(`/api/generate-mvp?blueprint_id=${blueprintId}`)
+      .then(r => (r.ok ? r.json() : null))
+      .then(d => { if (d?.generated) setMvpAlreadyBuilt(true); })
+      .catch(() => {});
+  }, [blueprintId, isSignedIn]);
 
-  async function autoSave(bp: Blueprint) {
+  const autoSave = useCallback(async (bp: Blueprint) => {
     try {
       const answers = sessionStorage.getItem("blueprint-input");
       const res = await fetch("/api/save-blueprint", {
@@ -997,20 +1274,41 @@ export default function BlueprintPage() {
         setSaved(true);
         if (data.id) setBlueprintId(data.id);
       }
-    } catch { /* silent */ }
-  }
+    } catch (error) {
+      console.error("Could not auto-save blueprint:", error);
+    }
+  }, []);
 
   useEffect(() => {
-    const raw = sessionStorage.getItem("blueprint-input");
-    if (!raw) { setStage("error"); setLoading(false); return; }
-
-    const cached = sessionStorage.getItem("blueprint-output");
-    if (cached) {
-      const parsed = parseBlueprint(cached);
-      if (parsed) { setBlueprint(parsed); setStage("done"); setLoading(false); return; }
+    if (!isLoaded || !blueprint || saved || saveAttempted.current) return;
+    if (isSignedIn) {
+      saveAttempted.current = true;
+      queueMicrotask(() => void autoSave(blueprint));
     }
+  }, [blueprint, isSignedIn, isLoaded, saved, autoSave]);
 
-    async function generateBlueprint() {
+  useEffect(() => {
+    let cancelled = false;
+
+    async function initialize() {
+      const raw = sessionStorage.getItem("blueprint-input");
+      if (!raw) {
+        setStage("error");
+        setLoading(false);
+        return;
+      }
+
+      const cached = sessionStorage.getItem("blueprint-output");
+      if (cached) {
+        const parsed = parseBlueprint(cached);
+        if (parsed) {
+          setBlueprint(parsed);
+          setStage("done");
+          setLoading(false);
+          return;
+        }
+      }
+
       try {
         setStage("thinking");
         await new Promise((r) => setTimeout(r, 600));
@@ -1026,7 +1324,7 @@ export default function BlueprintPage() {
 
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
-        let accumulated = "";
+        accumulatedRef.current = "";
         let sseBuffer = "";
 
         while (true) {
@@ -1044,32 +1342,35 @@ export default function BlueprintPage() {
               const json = JSON.parse(payload);
               const delta = json.choices?.[0]?.delta?.content;
               if (delta) {
-                accumulated += delta;
-                const partial = tryExtractPartialScore(accumulated);
+                accumulatedRef.current += delta;
+                const partial = tryExtractPartialScore(accumulatedRef.current);
                 if (partial) setPartialScore(partial);
-                setStreamProgress(analyzeStreamProgress(accumulated));
+                setStreamProgress(analyzeStreamProgress(accumulatedRef.current));
               }
             } catch { /* incomplete chunk — expected */ }
           }
         }
 
         setStage("finalizing");
-        const parsed = parseBlueprint(accumulated);
+        const parsed = parseBlueprint(accumulatedRef.current);
         if (!parsed) { setStage("error"); setLoading(false); return; }
 
-        const clean = accumulated.replace(/```json|```/g, "").trim();
+        const clean = accumulatedRef.current.replace(/```json|```/g, "").trim();
         sessionStorage.setItem("blueprint-output", clean);
-        setBlueprint(parsed);
+        if (!cancelled) setBlueprint(parsed);
         setStage("done");
       } catch (err) {
         console.error("Streaming blueprint error:", err);
         setStage("error");
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     }
 
-    generateBlueprint();
+    void initialize();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   function handleCopy() {
@@ -1099,13 +1400,13 @@ export default function BlueprintPage() {
 
   async function handleDownloadPDF() {
     if (!blueprint || pdfLoading) return;
-    if (!isSignedIn) { window.location.href = "/sign-in?redirect_url=/blueprint"; return; }
+    if (!isSignedIn) { router.push("/sign-in?redirect_url=/blueprint"); return; }
     setPdfLoading(true);
     try { await generatePDF(blueprint); } finally { setPdfLoading(false); }
   }
 
   function handleBuildThisForMe() {
-    if (!isSignedIn) { window.location.href = "/sign-in?redirect_url=/blueprint"; return; }
+    if (!isSignedIn) { router.push("/sign-in?redirect_url=/blueprint"); return; }
     setShowBuildModal(true);
   }
 
@@ -1135,17 +1436,17 @@ export default function BlueprintPage() {
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
               {pdfLoading ? "Generating..." : "Download PDF"}
             </button>
-            <a href="/interview" className="action-btn">
+            <Link href="/interview" className="action-btn">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
               New blueprint
-            </a>
+            </Link>
             {saved ? (
-              <a href="/dashboard" className="action-btn save-btn">View in Dashboard →</a>
+              <Link href="/dashboard" className="action-btn save-btn">View in Dashboard →</Link>
             ) : !isSignedIn ? (
-              <a href="/sign-in?redirect_url=/blueprint" className="action-btn save-btn">
+              <Link href="/sign-in?redirect_url=/blueprint" className="action-btn save-btn">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M19 21H5a2 2 0 01-2-2V5a2 2 0 012-2h11l5 5v11a2 2 0 01-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
                 Save blueprint
-              </a>
+              </Link>
             ) : null}
           </div>
         </div>
@@ -1173,15 +1474,24 @@ export default function BlueprintPage() {
         ))}
       </div>
 
+      {/* ── Chat to refine ── */}
+      <div className="chat-section-wrap">
+        <ChatPanel blueprint={blueprint} />
+      </div>
+
       <div className="build-this-section">
         <div className="build-this-inner">
           <div className="build-this-text">
-            <p className="build-this-eyebrow">Skip the build</p>
-            <h2 className="build-this-title">Want this built for you?</h2>
-            <p className="build-this-sub">We can turn this blueprint into a working MVP — code, repo, and deployment guide — so you can launch without writing a line.</p>
+            <p className="build-this-eyebrow">{mvpAlreadyBuilt ? "Already built" : "Free during early access"}</p>
+            <h2 className="build-this-title">{mvpAlreadyBuilt ? "Your MVP is ready" : "Want this built for you?"}</h2>
+            <p className="build-this-sub">
+              {mvpAlreadyBuilt
+                ? "You already generated this MVP. Open it to see the file list and re-download the same build — no new generation, no LLM cost."
+                : "We can turn this blueprint into a working MVP — code, README, and setup guide — so you can launch without writing a line. No payment required right now."}
+            </p>
           </div>
           <button className="build-this-btn" disabled={!!isSignedIn && !saved} onClick={handleBuildThisForMe}>
-            {isSignedIn && !saved ? "Preparing…" : "Build this for me"}
+            {isSignedIn && !saved ? "Preparing…" : mvpAlreadyBuilt ? "View / download again" : "Build this for me"}
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
           </button>
         </div>
@@ -1193,7 +1503,11 @@ export default function BlueprintPage() {
       </div>
 
       {showBuildModal && (
-        <BuildThisModal blueprintId={blueprintId} userEmail={userEmail} userImageUrl={userImageUrl} onClose={() => setShowBuildModal(false)} />
+        <BuildProgressModal
+          blueprintId={blueprintId}
+          onClose={() => setShowBuildModal(false)}
+          onBuildStatusChange={setMvpAlreadyBuilt}
+        />
       )}
 
       <style>{`
@@ -1356,7 +1670,49 @@ export default function BlueprintPage() {
         .do-not-list { padding-left:18px; margin:0; }
         .do-not-list li { font-size:14px; color:#555; margin-bottom:6px; line-height:1.6; }
         .do-not-list li:last-child { margin-bottom:0; }
-        .build-this-section { max-width:720px; margin:32px auto 0; padding:0 24px 48px; }
+
+        /* ── Chat ── */
+        .chat-section-wrap { max-width:720px; margin:24px auto 0; padding:0 24px; }
+        .chat-open-btn { width:100%; display:flex; align-items:center; gap:12px; background:#fff; border:1px solid #e8e8e5; border-radius:16px; padding:18px 22px; cursor:pointer; text-align:left; transition:border-color 0.15s, box-shadow 0.15s; font-family:'DM Sans',sans-serif; }
+        .chat-open-btn:hover { border-color:#ccc; box-shadow:0 2px 12px rgba(0,0,0,0.06); }
+        .chat-open-btn svg { flex-shrink:0; color:#888; }
+        .chat-open-btn > :nth-child(2) { font-size:14px; font-weight:600; color:#111; }
+        .chat-open-hint { font-size:12px; color:#aaa; margin-left:auto; flex-shrink:0; display:none; }
+        @media (min-width:480px) { .chat-open-hint { display:block; } }
+        .chat-panel { background:#fff; border:1px solid #e8e8e5; border-radius:16px; overflow:hidden; }
+        .chat-panel-header { display:flex; align-items:center; justify-content:space-between; padding:16px 20px; border-bottom:1px solid #f0f0ee; }
+        .chat-panel-header-left {}
+        .chat-panel-title { font-size:14px; font-weight:600; color:#111; }
+        .chat-panel-sub { font-size:12px; color:#aaa; margin-top:2px; }
+        .chat-panel-close { background:none; border:none; cursor:pointer; color:#aaa; padding:4px; border-radius:6px; transition:color 0.15s; }
+        .chat-panel-close:hover { color:#111; }
+        .chat-messages { min-height:200px; max-height:400px; overflow-y:auto; padding:16px 20px; display:flex; flex-direction:column; gap:12px; }
+        .chat-empty { padding:8px 0; }
+        .chat-empty-title { font-size:13px; font-weight:500; color:#888; margin-bottom:12px; }
+        .chat-prompts { display:flex; flex-direction:column; gap:6px; }
+        .chat-prompt-btn { text-align:left; background:#f8f8f7; border:1px solid #e8e8e5; border-radius:10px; padding:10px 14px; font-size:13px; color:#444; cursor:pointer; font-family:'DM Sans',sans-serif; transition:background 0.15s, border-color 0.15s; }
+        .chat-prompt-btn:hover { background:#f0f0ee; border-color:#ccc; }
+        .chat-msg { display:flex; }
+        .chat-msg--user { justify-content:flex-end; }
+        .chat-msg--assistant { justify-content:flex-start; }
+        .chat-msg-bubble { max-width:85%; padding:10px 14px; border-radius:14px; font-size:14px; line-height:1.65; white-space:pre-wrap; word-break:break-word; }
+        .chat-msg--user .chat-msg-bubble { background:#111; color:#fff; border-bottom-right-radius:4px; }
+        .chat-msg--assistant .chat-msg-bubble { background:#f4f4f2; color:#222; border-bottom-left-radius:4px; }
+        .chat-thinking { display:inline-flex; gap:4px; align-items:center; padding:2px 0; }
+        .chat-thinking span { width:6px; height:6px; border-radius:50%; background:#aaa; animation:chatThink 1.2s ease-in-out infinite; }
+        .chat-thinking span:nth-child(2) { animation-delay:0.2s; }
+        .chat-thinking span:nth-child(3) { animation-delay:0.4s; }
+        @keyframes chatThink { 0%,80%,100%{opacity:0.3;transform:scale(0.8)} 40%{opacity:1;transform:scale(1)} }
+        .chat-input-row { display:flex; align-items:flex-end; gap:8px; padding:12px 16px; border-top:1px solid #f0f0ee; }
+        .chat-input { flex:1; border:1px solid #e0e0dd; border-radius:10px; padding:10px 14px; font-size:14px; font-family:'DM Sans',sans-serif; outline:none; resize:none; line-height:1.5; transition:border-color 0.15s; }
+        .chat-input:focus { border-color:#999; }
+        .chat-input:disabled { opacity:0.5; }
+        .chat-send-btn { width:36px; height:36px; border-radius:10px; background:#111; border:none; cursor:pointer; display:flex; align-items:center; justify-content:center; color:#fff; transition:background 0.15s; flex-shrink:0; }
+        .chat-send-btn:hover:not(:disabled) { background:#333; }
+        .chat-send-btn:disabled { opacity:0.4; cursor:not-allowed; }
+        .chat-hint { font-size:11px; color:#bbb; text-align:right; padding:0 16px 10px; }
+
+        .build-this-section { max-width:720px; margin:24px auto 0; padding:0 24px 48px; }
         .build-this-inner { background:#111; border-radius:20px; padding:36px 40px; display:flex; align-items:center; justify-content:space-between; gap:24px; flex-wrap:wrap; }
         .build-this-text { flex:1; min-width:220px; }
         .build-this-eyebrow { font-size:11px; font-weight:600; letter-spacing:0.08em; text-transform:uppercase; color:#888; margin-bottom:8px; }
@@ -1389,6 +1745,13 @@ export default function BlueprintPage() {
         .build-modal-textarea { width:100%; border:1px solid #e0e0dd; border-radius:10px; padding:11px 14px; font-size:14px; font-family:'DM Sans',sans-serif; outline:none; resize:none; margin-bottom:14px; }
         .build-modal-textarea:focus { border-color:#999; }
         .build-modal-confirm { text-align:center; padding:12px 0; }
+        .build-modal-spinner { width:28px; height:28px; border:2px solid #e0e0dd; border-top-color:#111; border-radius:50%; animation:buildSpin 0.7s linear infinite; margin:20px auto 0; }
+        @keyframes buildSpin { to { transform: rotate(360deg); } }
+        .build-modal-filelist { background:#f8f8f7; border:1px solid #e8e8e5; border-radius:12px; padding:14px 16px; margin-bottom:16px; text-align:left; max-height:180px; overflow-y:auto; }
+        .build-modal-filelist-label { font-size:11px; font-weight:600; letter-spacing:0.04em; text-transform:uppercase; color:#999; margin-bottom:8px; }
+        .build-modal-filelist ul { list-style:none; margin:0; padding:0; display:flex; flex-direction:column; gap:4px; }
+        .build-modal-filelist li { font-size:12.5px; font-family:monospace; color:#444; }
+        .build-modal-caveat { font-size:11.5px; color:#aaa; line-height:1.5; margin-bottom:16px; }
         .build-modal-link-btn { background:none; border:none; font-size:13px; color:#999; cursor:pointer; margin-top:16px; text-decoration:underline; }
         .build-modal-link-btn:hover { color:#555; }
         .build-modal-error { font-size:13px; color:#dc2626; text-align:center; margin-top:10px; }
@@ -1411,6 +1774,7 @@ export default function BlueprintPage() {
           .build-modal-actions { flex-direction:column; }
           .risk-card { padding:22px 20px 20px; }
           .risk-row-top { flex-direction:column; }
+          .chat-section-wrap { padding:0 16px; }
         }
       `}</style>
     </main>

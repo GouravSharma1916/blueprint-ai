@@ -1,36 +1,112 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Blueprint AI
 
-## Getting Started
+Blueprint AI turns a short founder interview into a structured startup blueprint. It combines live competitor research with an AI-generated score, risk profile, MVP scope, build estimate, and go-to-market plan.
 
-First, run the development server:
+## Features
+
+- Five-question founder interview
+- Live competitor, market, Reddit, and failure research
+- Structured 12-section startup analysis
+- Risk and hidden-assumption assessment
+- MVP build estimate and go-to-market strategy
+- Clerk authentication and per-user blueprint history
+- PDF export and blueprint chat
+- Generated MVP source ZIP
+- Request validation, body limits, and route-level rate limits
+
+## Stack
+
+- Next.js 16 App Router and React 19
+- TypeScript and Tailwind CSS
+- Clerk authentication
+- Supabase PostgreSQL
+- OpenRouter with DeepSeek
+- Tavily research
+- jsPDF and JSZip
+- Vitest and GitHub Actions
+
+## Local setup
+
+Requirements:
+
+- Node.js 22+
+- npm 10+
+- Clerk application
+- Supabase project
+- OpenRouter API key
+- Tavily API key
+
+1. Install dependencies:
+
+   ```bash
+   npm ci
+   ```
+
+2. Copy the environment template:
+
+   ```bash
+   cp .env.example .env.local
+   ```
+
+3. Fill in `.env.local` with your own credentials.
+4. Apply [`supabase/schema.sql`](./supabase/schema.sql) to your Supabase project.
+5. Start the development server:
+
+   ```bash
+   npm run dev
+   ```
+
+6. Open `http://localhost:3000`.
+
+## Environment variables
+
+| Variable | Required | Purpose |
+| --- | --- | --- |
+| `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` | Yes | Browser-side Clerk configuration |
+| `CLERK_SECRET_KEY` | Yes | Server-side Clerk authentication |
+| `NEXT_PUBLIC_SUPABASE_URL` | Yes | Supabase project URL |
+| `SUPABASE_SERVICE_ROLE_KEY` | Yes | Server-only database access |
+| `OPENROUTER_API_KEY` | Yes | Blueprint, chat, and MVP generation |
+| `TAVILY_API_KEY` | Yes | Live research |
+
+Never expose server-only keys through `NEXT_PUBLIC_` variables.
+
+## Commands
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+npm run dev        # Development server
+npm run lint       # ESLint
+npm run typecheck  # TypeScript
+npm test           # Unit tests
+npm run audit      # Production dependency audit
+npm run build      # Production build
+npm start          # Production server
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+## Data model
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+The database schema is in [`supabase/schema.sql`](./supabase/schema.sql). It contains:
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+- `blueprints`: saved founder answers and generated output
+- `mvp_generations`: cached generated files and verification details
+- `build_interest`: founder interest responses and optional contact details
 
-## Learn More
+RLS is enabled. The application uses the Supabase service-role key only from server routes, and all user-scoped queries include the authenticated Clerk user ID.
 
-To learn more about Next.js, take a look at the following resources:
+## Security
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+- API keys remain server-only.
+- API bodies are schema-validated and size-limited.
+- AI and build routes are authenticated or rate-limited.
+- Database errors are logged server-side without exposing internals to clients.
+- Generated code is syntax-checked, but it is not a substitute for a full build and security review.
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+Report vulnerabilities privately through the repository owner's GitHub contact options rather than opening a public issue.
 
-## Deploy on Vercel
+## Deployment
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+Configure the environment variables in Vercel, apply the Supabase schema, and deploy `main`. The CI workflow runs lint, type checking, tests, dependency audit, and production build for pull requests and pushes to `main`.
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+## License
+
+No license has been selected yet. Until one is added, the repository owner retains all rights and reuse is not granted.

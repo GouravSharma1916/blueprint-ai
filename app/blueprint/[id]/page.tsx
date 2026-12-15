@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, useRef } from "react";
 import { useParams } from "next/navigation";
 import Link from "next/link";
 
@@ -530,12 +530,153 @@ async function generatePDF(blueprint: Blueprint) {
   doc.save("blueprint.pdf");
 }
 
+// ─── BUILD PROGRESS MODAL (same behavior as the fresh /blueprint page) ─────
+type BuildProgressStep = "checking" | "generating" | "done" | "error";
+interface MvpFileEntry { path: string; }
+
+function BuildProgressModal({
+  blueprintId, onClose, onBuildStatusChange,
+}: {
+  blueprintId: string;
+  onClose: () => void;
+  onBuildStatusChange?: (built: boolean) => void;
+}) {
+  const [step, setStep] = useState<BuildProgressStep>("checking");
+  const [error, setError] = useState("");
+  const [files, setFiles] = useState<MvpFileEntry[]>([]);
+  const startedRef = useRef(false);
+
+  useEffect(() => {
+    if (startedRef.current) return;
+    startedRef.current = true;
+    checkThenGenerate();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  async function fetchManifest(): Promise<MvpFileEntry[]> {
+    try {
+      const res = await fetch(`/api/generate-mvp?blueprint_id=${blueprintId}`);
+      if (!res.ok) return [];
+      const data = await res.json();
+      return data.generated ? (data.files ?? []) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  async function checkThenGenerate() {
+    setStep("checking");
+    const existing = await fetchManifest();
+    if (existing.length > 0) {
+      setFiles(existing);
+      setStep("done");
+      onBuildStatusChange?.(true);
+      return;
+    }
+    await generate();
+  }
+
+  async function generate() {
+    setStep("generating");
+    setError("");
+    try {
+      const res = await fetch("/api/generate-mvp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ blueprint_id: blueprintId }),
+      });
+
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({})) as Partial<{
+          error: string;
+          detail: string;
+        }>;
+        throw new Error(d.error || d.detail || `Generation failed (${res.status})`);
+      }
+
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "mvp.zip";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+
+      const manifest = await fetchManifest();
+      setFiles(manifest);
+      setStep("done");
+      onBuildStatusChange?.(true);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : "Generation failed");
+      setStep("error");
+    }
+  }
+
+  return (
+    <div className="modal-overlay" onClick={onClose}>
+      <div className="modal-box build-modal-box" onClick={(e) => e.stopPropagation()}>
+        <button className="build-modal-close" onClick={onClose} aria-label="Close">×</button>
+
+        {step === "checking" && (
+          <div className="build-modal-confirm">
+            <p className="build-modal-eyebrow">Checking</p>
+            <h2 className="build-modal-title">Looking for an existing build…</h2>
+            <div className="build-modal-spinner" />
+          </div>
+        )}
+
+        {step === "generating" && (
+          <div className="build-modal-confirm">
+            <p className="build-modal-eyebrow">Free during early access</p>
+            <h2 className="build-modal-title">Generating your MVP…</h2>
+            <p className="build-modal-sub">This takes about 30–60 seconds — writing code files, README, and setup guide straight from your blueprint&apos;s MVP scope.</p>
+            <div className="build-modal-spinner" />
+          </div>
+        )}
+
+        {step === "done" && (
+          <div className="build-modal-confirm">
+            <h2 className="build-modal-title">Your MVP is ready</h2>
+            <p className="build-modal-sub">mvp.zip should be downloading now. This build is saved to your account — come back to this blueprint anytime to re-download the same files without regenerating.</p>
+            {files.length > 0 && (
+              <div className="build-modal-filelist">
+                <p className="build-modal-filelist-label">What&apos;s inside ({files.length} files)</p>
+                <ul>
+                  {files.map((f, i) => <li key={i}>{f.path}</li>)}
+                </ul>
+              </div>
+            )}
+            <p className="build-modal-caveat">No build or test check has been run on this code — review it before relying on it.</p>
+            <button className="build-btn-yes" style={{ width: "100%" }} onClick={generate}>Download again</button>
+            <button className="build-modal-link-btn" onClick={onClose}>Back to blueprint</button>
+          </div>
+        )}
+
+        {step === "error" && (
+          <div className="build-modal-confirm">
+            <h2 className="build-modal-title">Something went wrong</h2>
+            <p className="build-modal-sub">{error}</p>
+            <button className="build-btn-yes" style={{ width: "100%" }} onClick={generate}>Try again</button>
+            <button className="build-modal-link-btn" onClick={onClose}>Close</button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+// ─────────────────────────────────────────────────────────────────────────────
+
 export default function SavedBlueprintPage() {
-  const { id } = useParams();
+  const params = useParams();
+  const id = Array.isArray(params.id) ? params.id[0] : params.id;
   const [blueprint, setBlueprint]   = useState<Blueprint | null>(null);
   const [loading, setLoading]       = useState(true);
   const [notFound, setNotFound]     = useState(false);
   const [pdfLoading, setPdfLoading] = useState(false);
+  const [showBuildModal, setShowBuildModal] = useState(false);
+  const [mvpAlreadyBuilt, setMvpAlreadyBuilt] = useState(false);
 
   useEffect(() => {
     async function load() {
@@ -548,6 +689,17 @@ export default function SavedBlueprintPage() {
       finally { setLoading(false); }
     }
     if (id) load();
+  }, [id]);
+
+  // Check whether an MVP was already generated for this blueprint, so the CTA
+  // reflects reality instead of always offering to "build" something that's
+  // already sitting in the account.
+  useEffect(() => {
+    if (!id) return;
+    fetch(`/api/generate-mvp?blueprint_id=${id}`)
+      .then(r => (r.ok ? r.json() : null))
+      .then(d => { if (d?.generated) setMvpAlreadyBuilt(true); })
+      .catch(() => {});
   }, [id]);
 
   function handleCopy() {
@@ -650,10 +802,36 @@ export default function SavedBlueprintPage() {
         ))}
       </div>
 
+      <div className="build-this-section">
+        <div className="build-this-inner">
+          <div className="build-this-text">
+            <p className="build-this-eyebrow">{mvpAlreadyBuilt ? "Already built" : "Free during early access"}</p>
+            <h2 className="build-this-title">{mvpAlreadyBuilt ? "Your MVP is ready" : "Want this built for you?"}</h2>
+            <p className="build-this-sub">
+              {mvpAlreadyBuilt
+                ? "You already generated this MVP. Open it to see the file list and re-download the same build — no new generation, no LLM cost."
+                : "We can turn this blueprint into a working MVP — code, README, and setup guide — so you can launch without writing a line. No payment required right now."}
+            </p>
+          </div>
+          <button className="build-this-btn" onClick={() => setShowBuildModal(true)}>
+            {mvpAlreadyBuilt ? "View / download again" : "Build this for me"}
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
+          </button>
+        </div>
+      </div>
+
       <div className="bp-footer">
         <p>Generated by Blueprint AI · Not financial or legal advice</p>
         <Link href="/interview">Start a new blueprint →</Link>
       </div>
+
+      {showBuildModal && id && (
+        <BuildProgressModal
+          blueprintId={id}
+          onClose={() => setShowBuildModal(false)}
+          onBuildStatusChange={setMvpAlreadyBuilt}
+        />
+      )}
 
       <style>{`
         @import url('https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=DM+Sans:opsz,wght@9..40,400;9..40,500;9..40,600&display=swap');
@@ -798,7 +976,7 @@ export default function SavedBlueprintPage() {
         .research-source-url { font-size:11px; color:#aaa; flex-shrink:0; }
         .inline-link { color:#2563eb; text-decoration:underline; text-decoration-color:#bfdbfe; word-break:break-word; }
         .inline-link:hover { color:#1d4ed8; }
-        .bp-sections { max-width:720px; margin:0 auto; padding:16px 24px 48px; display:flex; flex-direction:column; gap:12px; }
+        .bp-sections { max-width:720px; margin:0 auto; padding:16px 24px 0; display:flex; flex-direction:column; gap:12px; }
         .section-card { background:#fff; border:1px solid #e8e8e5; border-radius:16px; padding:28px 28px 24px; animation:fadeUp 0.4s ease both; transition:box-shadow 0.2s; }
         .section-card:hover { box-shadow:0 4px 20px rgba(0,0,0,0.05); }
         .section-card--founder { border-color:#d4d0c8; background:#fafaf8; }
@@ -821,10 +999,43 @@ export default function SavedBlueprintPage() {
         .do-not-list { padding-left:18px; margin:0; }
         .do-not-list li { font-size:14px; color:#555; margin-bottom:6px; line-height:1.6; }
         .do-not-list li:last-child { margin-bottom:0; }
+
+        .build-this-section { max-width:720px; margin:24px auto 0; padding:0 24px 48px; }
+        .build-this-inner { background:#111; border-radius:20px; padding:36px 40px; display:flex; align-items:center; justify-content:space-between; gap:24px; flex-wrap:wrap; }
+        .build-this-text { flex:1; min-width:220px; }
+        .build-this-eyebrow { font-size:11px; font-weight:600; letter-spacing:0.08em; text-transform:uppercase; color:#888; margin-bottom:8px; }
+        .build-this-title { font-family:'Instrument Serif',serif; font-size:26px; font-weight:400; color:#fff; line-height:1.2; margin-bottom:10px; }
+        .build-this-sub { font-size:14px; color:#888; line-height:1.7; max-width:380px; }
+        .build-this-btn { display:inline-flex; align-items:center; gap:8px; background:#fff; color:#111; font-family:'DM Sans',sans-serif; font-size:14px; font-weight:600; border:none; border-radius:99px; padding:13px 24px; cursor:pointer; white-space:nowrap; transition:background 0.15s,transform 0.1s; flex-shrink:0; }
+        .build-this-btn:hover { background:#f0f0ee; transform:translateY(-1px); }
+        .build-this-btn:active { transform:translateY(0); }
+        .build-this-btn:disabled { opacity:0.5; cursor:not-allowed; transform:none; }
+        .build-modal-box { max-width:400px; text-align:left; }
+        .build-modal-close { position:absolute; top:16px; right:18px; background:none; border:none; font-size:22px; color:#aaa; cursor:pointer; line-height:1; padding:4px; }
+        .build-modal-close:hover { color:#555; }
+        .build-modal-eyebrow { font-size:11px; font-weight:600; letter-spacing:0.08em; text-transform:uppercase; color:#6366f1; margin-bottom:8px; }
+        .build-modal-title { font-size:20px; font-weight:700; color:#111; margin-bottom:8px; }
+        .build-modal-sub { font-size:14px; color:#666; line-height:1.65; margin-bottom:20px; }
+        .build-btn-yes { flex:1; background:#111; color:#fff; border:none; border-radius:10px; padding:11px; font-size:14px; font-weight:600; cursor:pointer; transition:background 0.15s; }
+        .build-btn-yes:hover:not(:disabled) { background:#333; }
+        .build-btn-yes:disabled { opacity:0.5; cursor:not-allowed; }
+        .build-modal-confirm { text-align:center; padding:12px 0; }
+        .build-modal-spinner { width:28px; height:28px; border:2px solid #e0e0dd; border-top-color:#111; border-radius:50%; animation:buildSpin 0.7s linear infinite; margin:20px auto 0; }
+        @keyframes buildSpin { to { transform: rotate(360deg); } }
+        .build-modal-filelist { background:#f8f8f7; border:1px solid #e8e8e5; border-radius:12px; padding:14px 16px; margin-bottom:16px; text-align:left; max-height:180px; overflow-y:auto; }
+        .build-modal-filelist-label { font-size:11px; font-weight:600; letter-spacing:0.04em; text-transform:uppercase; color:#999; margin-bottom:8px; }
+        .build-modal-filelist ul { list-style:none; margin:0; padding:0; display:flex; flex-direction:column; gap:4px; }
+        .build-modal-filelist li { font-size:12.5px; font-family:monospace; color:#444; }
+        .build-modal-caveat { font-size:11.5px; color:#aaa; line-height:1.5; margin-bottom:16px; }
+        .build-modal-link-btn { background:none; border:none; font-size:13px; color:#999; cursor:pointer; margin-top:16px; text-decoration:underline; }
+        .build-modal-link-btn:hover { color:#555; }
+        .build-modal-error { font-size:13px; color:#dc2626; text-align:center; margin-top:10px; }
         .bp-footer { max-width:720px; margin:0 auto; padding:24px 24px 48px; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; border-top:1px solid #e8e8e5; }
         .bp-footer p { font-size:12px; color:#bbb; }
         .bp-footer a { font-size:13px; font-weight:500; color:#111; text-decoration:none; }
         .bp-footer a:hover { text-decoration:underline; }
+        .modal-overlay { position:fixed; inset:0; background:rgba(0,0,0,0.4); display:flex; align-items:center; justify-content:center; z-index:100; padding:24px; }
+        .modal-box { position:relative; background:#fff; border-radius:20px; padding:32px; width:100%; text-align:center; }
         @media (max-width:600px) {
           .bp-hero { padding:32px 16px 28px; }
           .section-card { padding:22px 18px 20px; }
@@ -836,6 +1047,8 @@ export default function SavedBlueprintPage() {
           .bp-nav-right { gap:8px; }
           .risk-card { padding:22px 20px 20px; }
           .risk-row-top { flex-direction:column; }
+          .build-this-section { padding:0 16px 40px; }
+          .build-this-inner { flex-direction:column; align-items:flex-start; padding:28px 24px; }
         }
       `}</style>
     </main>

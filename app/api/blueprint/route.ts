@@ -1,9 +1,20 @@
 import { researchIdea, formatResearchForPrompt, extractSources } from "@/lib/research";
+import {
+  ApiError,
+  clientRateLimitKey,
+  enforceRateLimit,
+  jsonError,
+  parseJson,
+} from "@/lib/api";
+import { blueprintAnswersSchema } from "@/lib/schemas";
+import { fetchOpenRouter } from "@/lib/server";
 
 export async function POST(req: Request) {
   try {
-    const body = await req.json();
-    const { idea = "", problem = "" } = body;
+    const body = await parseJson(req, blueprintAnswersSchema);
+    const { idea, problem } = body;
+
+    enforceRateLimit(clientRateLimitKey(req), { limit: 5, windowMs: 10 * 60 * 1000 });
 
     // ── Research step (runs before DeepSeek) ──
     const research = await researchIdea(idea, problem);
@@ -82,6 +93,9 @@ GTM STRATEGY RULES:
 REAL-WORLD RESEARCH (treat as ground truth — not your training knowledge):
 
 ${researchBlock}
+
+SOURCE INVENTORY (only use these exact URLs in researchSources):
+${JSON.stringify(sources)}
 
 RULES FOR USING THIS RESEARCH:
 - When naming competitors in Section 4 and Section 12, you MUST reference specific companies found in the research above with their URLs.
@@ -279,30 +293,18 @@ REMINDER BEFORE YOU RESPOND:
 - Is the output valid JSON with no markdown or backticks? If not, fix it.
 `;
 
-    const upstream = await fetch(
-      "https://openrouter.ai/api/v1/chat/completions",
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${process.env.OPENROUTER_API_KEY}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          model: "deepseek/deepseek-chat",
-          messages: [{ role: "user", content: prompt }],
-          temperature: 0.6,
-          stream: true,
-        }),
-      }
-    );
+    const upstream = await fetchOpenRouter({
+      model: "deepseek/deepseek-chat",
+      messages: [{ role: "user", content: prompt }],
+      temperature: 0.6,
+      max_tokens: 8000,
+      stream: true,
+    });
 
     if (!upstream.ok || !upstream.body) {
       const err = await upstream.text().catch(() => "");
-      console.error("OpenRouter error:", err);
-      return Response.json(
-        { success: false, error: "Upstream model error" },
-        { status: 502 }
-      );
+      console.error("OpenRouter blueprint error:", upstream.status, err.slice(0, 500));
+      throw new ApiError("The AI provider returned an error", 502);
     }
 
     const reader = upstream.body.getReader();
@@ -332,11 +334,6 @@ REMINDER BEFORE YOU RESPOND:
     });
 
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Unknown error";
-    console.error("Blueprint API error:", message);
-    return Response.json(
-      { success: false, error: message },
-      { status: 500 }
-    );
+    return jsonError(error);
   }
 }

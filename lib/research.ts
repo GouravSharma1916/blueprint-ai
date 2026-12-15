@@ -1,3 +1,5 @@
+import { requireEnv } from "@/lib/api";
+
 export interface ResearchResult {
   title: string;
   content: string;
@@ -11,26 +13,44 @@ export interface IdeaResearch {
   marketSize: ResearchResult[];
 }
 
-async function tavilySearch(query: string, maxResults = 4): Promise<ResearchResult[]> {
+interface TavilyResult {
+  title?: unknown;
+  content?: unknown;
+  url?: unknown;
+}
+
+interface TavilyResponse {
+  results?: TavilyResult[];
+}
+
+async function tavilySearch(
+  query: string,
+  apiKey: string,
+  maxResults = 4
+): Promise<ResearchResult[]> {
   try {
     const res = await fetch("https://api.tavily.com/search", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        api_key: process.env.TAVILY_API_KEY,
+        api_key: apiKey,
         query,
         max_results: maxResults,
         search_depth: "basic",
       }),
     });
-    if (!res.ok) return [];
-    const data = await res.json();
-    return (data.results ?? []).map((r: any) => ({
-      title: r.title ?? "",
-      content: (r.content ?? "").slice(0, 300),
-      url: r.url ?? "",
+    if (!res.ok) {
+      console.error("Tavily search failed:", res.status);
+      return [];
+    }
+    const data = (await res.json()) as TavilyResponse;
+    return (data.results ?? []).map((r) => ({
+      title: typeof r.title === "string" ? r.title : "",
+      content: typeof r.content === "string" ? r.content.slice(0, 300) : "",
+      url: typeof r.url === "string" ? r.url : "",
     }));
-  } catch {
+  } catch (error) {
+    console.error("Tavily search error:", error);
     return [];
   }
 }
@@ -39,11 +59,12 @@ export async function researchIdea(
   idea: string,
   problem: string
 ): Promise<IdeaResearch> {
+  const apiKey = requireEnv("TAVILY_API_KEY");
   const [competitors, reddit, failures, marketSize] = await Promise.all([
-    tavilySearch(`${idea} alternatives competitors pricing`),
-    tavilySearch(`${problem} site:reddit.com`),
-    tavilySearch(`${idea} startup failed shut down pivoted`),
-    tavilySearch(`${idea} market size TAM SAM 2024 2025`),
+    tavilySearch(`${idea} alternatives competitors pricing`, apiKey),
+    tavilySearch(`${problem} site:reddit.com`, apiKey),
+    tavilySearch(`${idea} startup failed shut down pivoted`, apiKey),
+    tavilySearch(`${idea} market size TAM SAM 2024 2025`, apiKey),
   ]);
   return { competitors, reddit, failures, marketSize };
 }

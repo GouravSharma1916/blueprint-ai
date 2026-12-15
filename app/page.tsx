@@ -2,7 +2,7 @@
 import { ArrowRight } from "lucide-react";
 import { useAuth, UserButton } from "@clerk/nextjs";
 import Link from "next/link";
-import { useEffect, useRef } from "react";
+import { useEffect } from "react";
 
 // ---------- Scroll-reveal hook ----------
 function useScrollReveal() {
